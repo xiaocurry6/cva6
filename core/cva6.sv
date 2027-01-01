@@ -594,6 +594,7 @@ module cva6
   logic csr_write_fflags_commit_cs;
   logic icache_en_csr;
   logic acc_cons_en_csr;
+  logic [1:0] vlsu_mem_pending;
   logic [31:0] fence_t_pad_csr_ctrl;
   logic fence_t_src_sel_csr_ctrl;
   logic [31:0] fence_t_ceil_csr_ctrl;
@@ -633,6 +634,7 @@ module cva6
   logic flush_tlb_gvma_ctrl_ex;
   logic fence_i_commit_controller;
   logic fence_commit_controller;
+  logic acc_mem_drained;
   logic sfence_vma_commit_controller;
   logic hfence_vvma_commit_controller;
   logic hfence_gvma_commit_controller;
@@ -1145,6 +1147,7 @@ module cva6
       .commit_tran_id_o  (lsu_commit_trans_id),
       .amo_valid_commit_o(amo_valid_commit),
       .no_st_pending_i   (no_st_pending_commit),
+      .acc_mem_drained_i (acc_mem_drained),
       .commit_csr_o      (csr_commit_commit_ex),
       .fence_i_o         (fence_i_commit_controller),
       .fence_o           (fence_commit_controller),
@@ -1239,6 +1242,7 @@ module cva6
       .icache_en_o             (icache_en_csr),
       .dcache_en_o             (dcache_en_csr_nbdcache),
       .acc_cons_en_o           (acc_cons_en_csr),
+      .vlsu_mem_pending_i      (vlsu_mem_pending),
       .fence_t_pad_o           (fence_t_pad_csr_ctrl),
       .fence_t_src_sel_o       (fence_t_src_sel_csr_ctrl),
       .fence_t_ceil_i          (fence_t_ceil_csr_ctrl),
@@ -1621,7 +1625,9 @@ module cva6
         .issue_stall_o         (stall_acc_id),
         .fu_data_i             (fu_data_id_ex[0]),
         .commit_instr_i        (commit_instr_id_commit),
-        .commit_st_barrier_i   (fence_i_commit_controller | fence_commit_controller),
+        .commit_st_barrier_i   (fence_i_commit_controller),
+        .acc_mem_drained_o     (acc_mem_drained),
+        .vlsu_mem_pending_o    (vlsu_mem_pending),
         .acc_trans_id_o        (acc_trans_id_ex_id),
         .acc_result_o          (acc_result_ex_id),
         .acc_valid_o           (acc_valid_ex_id),
@@ -1655,6 +1661,8 @@ module cva6
     assign dirty_v_state              = '0;
     assign acc_valid_acc_ex           = '0;
     assign halt_acc_ctrl              = '0;
+    assign acc_mem_drained            = 1'b1;
+    assign vlsu_mem_pending           = '0;
     assign stall_st_pending_ex        = '0;
     assign flush_acc                  = '0;
     assign single_step_acc_commit     = '0;

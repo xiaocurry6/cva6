@@ -171,6 +171,8 @@ module csr_regfile
     input logic [31:0] fence_t_ceil_i,
     // Accelerator memory consistent mode - ACC_DISPATCHER
     output logic acc_cons_en_o,
+    // Ara memory instructions pending, ordered as {store, load}.
+    input logic [1:0] vlsu_mem_pending_i,
     // read/write address to performance counter module - PERF_COUNTERS
     output logic [11:0] perf_addr_o,
     // write data to performance counter module - PERF_COUNTERS
@@ -335,6 +337,9 @@ module csr_regfile
   assign fs_o = mstatus_q.fs;
   assign vfs_o = (CVA6Cfg.RVH) ? vsstatus_q.fs : riscv::Off;
   assign vs_o = mstatus_q.vs;
+
+  logic vlsu_status_access;
+  assign vlsu_status_access = CVA6Cfg.EnableAccelerator && (mstatus_q.vs != riscv::Off);
   // ----------------
   // CSR Read logic
   // ----------------
@@ -864,6 +869,14 @@ module csr_regfile
         riscv::CSR_ACC_CONS: begin
           if (CVA6Cfg.EnableAccelerator) begin
             csr_rdata = acc_cons_q;
+          end else begin
+            read_access_exception = 1'b1;
+          end
+        end
+        riscv::CSR_VLSU_STATUS: begin
+          if (vlsu_status_access) begin
+            // Reserved bits read as zero. Error reporting is not connected yet.
+            csr_rdata = {{(CVA6Cfg.XLEN - 2){1'b0}}, vlsu_mem_pending_i};
           end else begin
             read_access_exception = 1'b1;
           end
@@ -1806,6 +1819,11 @@ module csr_regfile
           end else begin
             update_access_exception = 1'b1;
           end
+        end
+        riscv::CSR_VLSU_STATUS: begin
+          // Writes are accepted, and neither the pending bits nor the zero error
+          // bits are changed by a write.
+          if (!vlsu_status_access) update_access_exception = 1'b1;
         end
         // PMP locked logic
         // 1. refuse to update any locked entry

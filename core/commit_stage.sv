@@ -74,6 +74,7 @@ module commit_stage
     output logic amo_valid_commit_o,
     // no store is pending - EX_STAGE
     input logic no_st_pending_i,
+    input logic acc_mem_drained_i,
     // Commit the pending CSR instruction - EX_STAGE
     output logic commit_csr_o,
     // Flush I$ and pipeline - CONTROLLER
@@ -294,9 +295,12 @@ module commit_stage
         // from interrupt service routine
         if (commit_instr_i[0].op == FENCE) begin
           if (!commit_drop_i[0]) begin
-            commit_ack_o[0] = no_st_pending_i;
-            // tell the controller to flush the D$
-            fence_o = no_st_pending_i;
+            // Keep the fence and its CSR buffer entry until both memory paths drain.
+            fence_o = no_st_pending_i && acc_mem_drained_i;
+            commit_ack_o[0] = fence_o;
+            commit_macro_ack[0] &= fence_o;
+            commit_csr_o &= fence_o;
+            we_gpr_o[0] &= fence_o;
           end
         end
         // ------------------

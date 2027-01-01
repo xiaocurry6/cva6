@@ -30,7 +30,8 @@ module acc_dispatcher
     parameter type acc_mmu_req_t = logic,
     parameter type acc_mmu_resp_t = logic,
     parameter type acc_cfg_t = logic,
-    parameter acc_cfg_t AccCfg = '0
+    parameter acc_cfg_t AccCfg = '0,
+    parameter int unsigned MaxInflightMemOps = 8
 ) (
     input logic clk_i,
     input logic rst_ni,
@@ -60,7 +61,10 @@ module acc_dispatcher
     output logic acc_valid_ex_o,  // FU executed
     // Interface with the commit stage
     input logic [CVA6Cfg.NrCommitPorts-1:0] commit_ack_i,
-    input logic commit_st_barrier_i,  // A store barrier was commited
+    input logic commit_st_barrier_i,  // FENCE.I has committed
+    output logic acc_mem_drained_o,
+    // Inflight memory instructions accepted by Ara, for vlsu_status.
+    output logic [1:0] vlsu_mem_pending_o,
     // Interface with the load/store unit
     output logic acc_stall_st_pending_o,
     input logic acc_no_st_pending_i,
@@ -114,7 +118,16 @@ module acc_dispatcher
   logic acc_no_ld_pending;
   logic acc_no_st_pending;
 
-  // Stall issue stage in three cases:
+  // FENCE issues in port 0. Its commit flush releases the stall. An older
+  // misprediction can also cancel it. Older requests and responses remain active.
+  logic fence_inflight_q;
+  `FF(fence_inflight_q,
+      !flush_unissued_instr_i && !flush_ex_i &&
+          (fence_inflight_q || (issue_instr_hs_i && !issue_instr_i.ex.valid &&
+                               issue_instr_i.op == FENCE)),
+      1'b0)
+
+  // Stall issue on accelerator backpressure or to enforce memory ordering.
   always_comb begin : stall_issue
     unique case (issue_instr_i.fu)
       ACCEL:
@@ -128,6 +141,7 @@ module acc_dispatcher
       issue_stall_o = acc_cons_en_i & (~acc_no_st_pending | ~acc_no_ld_pending);
       default: issue_stall_o = 1'b0;
     endcase
+    issue_stall_o |= fence_inflight_q;
   end
 
   /***********************
@@ -189,30 +203,37 @@ module acc_dispatcher
 
     // We received a new instruction
     if (acc_valid_q) insn_pending_d[acc_data.trans_id] = 1'b1;
-    // Flush all received instructions
-    if (flush_ex_i) insn_pending_d = '0;
-
     // An accelerator instruction is no longer speculative.
     if (acc_commit && insn_pending_q[acc_commit_trans_id]) begin
       insn_ready_d[acc_commit_trans_id]   = 1'b1;
       insn_pending_d[acc_commit_trans_id] = 1'b0;
     end
 
-    // An accelerator instruction was issued.
-    if (acc_req_o.acc_req.req_valid) insn_ready_d[acc_req_o.acc_req.trans_id] = 1'b0;
+    // Once the request enters the spill register, it no longer needs the queue's
+    // send permission. Keep that permission while the spill register is full.
+    if (acc_insn_queue_pop) insn_ready_d[acc_insn_queue_o.trans_id] = 1'b0;
+
+    if (flush_ex_i) begin
+      insn_pending_d = '0;
+      insn_ready_d   = '0;
+    end
   end : p_non_speculative_ff
 
   /*************************
    *  Accelerator request  *
    *************************/
 
-  accelerator_req_t acc_req;
-  logic             acc_req_valid;
-  logic             acc_req_ready;
+  typedef struct packed {
+    accelerator_req_t req;
+    logic             is_load;
+    logic             is_store;
+  } buffered_req_t;
 
-  accelerator_req_t acc_req_int;
+  buffered_req_t acc_req, acc_req_int;
+  logic acc_req_valid, acc_req_ready, acc_req_accepted;
+
   spill_register #(
-      .T(accelerator_req_t)
+      .T(buffered_req_t)
   ) i_accelerator_req_register (
       .clk_i  (clk_i),
       .rst_ni (rst_ni),
@@ -224,11 +245,12 @@ module acc_dispatcher
       .ready_i(acc_resp_i.acc_resp.req_ready)
   );
 
-  assign acc_req_o.acc_req.insn          = acc_req_int.insn;
-  assign acc_req_o.acc_req.rs1           = acc_req_int.rs1;
-  assign acc_req_o.acc_req.rs2           = acc_req_int.rs2;
-  assign acc_req_o.acc_req.frm           = acc_req_int.frm;
-  assign acc_req_o.acc_req.trans_id      = acc_req_int.trans_id;
+  assign acc_req_accepted = acc_req_o.acc_req.req_valid && acc_resp_i.acc_resp.req_ready;
+  assign acc_req_o.acc_req.insn          = acc_req_int.req.insn;
+  assign acc_req_o.acc_req.rs1           = acc_req_int.req.rs1;
+  assign acc_req_o.acc_req.rs2           = acc_req_int.req.rs2;
+  assign acc_req_o.acc_req.frm           = acc_req_int.req.frm;
+  assign acc_req_o.acc_req.trans_id      = acc_req_int.req.trans_id;
   assign acc_req_o.acc_req.store_pending = !acc_no_st_pending_i && acc_cons_en_i;
   assign acc_req_o.acc_req.acc_cons_en   = acc_cons_en_i;
   assign acc_req_o.acc_req.inval_ready   = inval_ready_i;
@@ -247,7 +269,9 @@ module acc_dispatcher
 
     // Unpack fu_data_t into acc_req_t
     if (!acc_insn_queue_empty) begin
-      acc_req = '{
+      acc_req.is_load  = acc_insn_queue_o.operation == ACCEL_OP_LOAD;
+      acc_req.is_store = acc_insn_queue_o.operation == ACCEL_OP_STORE;
+      acc_req.req = '{
           // Instruction is forwarded from the decoder as an immediate
           // -
           // frm rounding information is up to date during a valid request to the accelerator
@@ -266,8 +290,10 @@ module acc_dispatcher
           default: '0
       };
       // Wait until the instruction is no longer speculative.
-      acc_req_valid      = insn_ready_q[acc_insn_queue_o.trans_id] ||
-                           (acc_commit && insn_pending_q[acc_commit_trans_id] && !flush_unissued_instr_i);
+      acc_req_valid = !flush_unissued_instr_i &&
+                      (insn_ready_q[acc_insn_queue_o.trans_id] ||
+                       (acc_commit && insn_pending_q[acc_commit_trans_id] &&
+                        acc_commit_trans_id == acc_insn_queue_o.trans_id));
       acc_insn_queue_pop = acc_req_valid && acc_req_ready;
     end
   end
@@ -276,8 +302,8 @@ module acc_dispatcher
    *  Accelerator response  *
    **************************/
 
-  logic acc_ld_disp;
-  logic acc_st_disp;
+  logic acc_ld_buffered, acc_st_buffered;
+  logic acc_ld_disp, acc_st_disp;
 
   assign acc_trans_id_o = acc_resp_i.acc_resp.trans_id;
   assign acc_result_o = acc_resp_i.acc_resp.result;
@@ -293,9 +319,10 @@ module acc_dispatcher
   // Always ready to receive responses
   assign acc_req_o.acc_req.resp_ready = 1'b1;
 
-  // Signal dispatched load/store to issue stage
-  assign acc_ld_disp = acc_req_valid && (acc_insn_queue_o.operation == ACCEL_OP_LOAD);
-  assign acc_st_disp = acc_req_valid && (acc_insn_queue_o.operation == ACCEL_OP_STORE);
+  assign acc_ld_buffered = acc_insn_queue_pop && acc_req.is_load;
+  assign acc_st_buffered = acc_insn_queue_pop && acc_req.is_store;
+  assign acc_ld_disp = acc_req_accepted && acc_req_int.is_load;
+  assign acc_st_disp = acc_req_accepted && acc_req_int.is_store;
 
   // Cache invalidation
   assign inval_valid_o = acc_resp_i.acc_resp.inval_valid;
@@ -309,10 +336,16 @@ module acc_dispatcher
   // it reached the top of the scoreboard and it hasn't been
   // issued yet
   always_comb begin : accelerator_commit
-    acc_commit = 1'b0;
-    if (!commit_instr_i[0].valid && commit_instr_i[0].fu == ACCEL) acc_commit = 1'b1;
-    if (commit_instr_i[0].valid && !commit_instr_i[1].valid && commit_instr_i[1].fu == ACCEL)
-      acc_commit = 1'b1;
+    acc_commit = !commit_instr_i[0].valid && commit_instr_i[0].fu == ACCEL;
+    acc_commit_trans_id = commit_instr_i[0].trans_id;
+    if (CVA6Cfg.NrCommitPorts > 1) begin
+      // The second port may dispatch early, except across a fence in port 0.
+      if (commit_instr_i[0].valid && !(commit_instr_i[0].op inside {FENCE, FENCE_I}) &&
+          !commit_instr_i[1].valid && commit_instr_i[1].fu == ACCEL) begin
+        acc_commit = 1'b1;
+        acc_commit_trans_id = commit_instr_i[1].trans_id;
+      end
+    end
   end
 
   // Dirty the V state if we are committing anything related to the vector accelerator
@@ -323,16 +356,12 @@ module acc_dispatcher
     end
   end
 
-  assign acc_commit_trans_id = !commit_instr_i[0].valid ? commit_instr_i[0].trans_id
-                                                        : commit_instr_i[1].trans_id;
-
   /**************************
    *  Accelerator barriers  *
    **************************/
 
-  // On a store barrier (i.e. any barrier that requires preceeding stores to complete
-  // before continuing execution), halt execution while there are pending stores in
-  // the accelerator pipeline.
+  // Keep the post-commit store barrier for FENCE.I. FENCE waits at commit instead,
+  // so earlier instructions can finish without halting the core.
   logic wait_acc_store_d, wait_acc_store_q;
   `FF(wait_acc_store_q, wait_acc_store_d, '0)
 
@@ -344,13 +373,32 @@ module acc_dispatcher
    *  Load/Store tracking   *
    **************************/
 
+  localparam int unsigned InflightMemCountWidth = idx_width(MaxInflightMemOps + 1);
+
+  logic [1:0] acc_buffered_loads_q, acc_buffered_stores_q;
+  logic [InflightMemCountWidth-1:0] acc_disp_loads_pending, acc_disp_stores_pending;
+
+  // The spill register holds up to two requests. Its contents survive a pipeline flush.
+  `FF(acc_buffered_loads_q, acc_buffered_loads_q + acc_ld_buffered - acc_ld_disp, '0)
+  `FF(acc_buffered_stores_q, acc_buffered_stores_q + acc_st_buffered - acc_st_disp, '0)
+
+  // ST_PENDING is bit 1, LD_PENDING is bit 0.
+  assign vlsu_mem_pending_o = {acc_disp_stores_pending != '0, acc_disp_loads_pending != '0};
+
+  // At a FENCE in the head commit slot, only older instructions have permission to
+  // enter the spill register. The remaining speculative queue entries do not participate.
+  // Check registered counters so the final completion is sampled before commit.
+  assign acc_mem_drained_o = !(|insn_ready_q) && !acc_req_o.acc_req.req_valid &&
+                             acc_disp_loads_pending == '0 && acc_disp_stores_pending == '0 &&
+                             !acc_resp_i.acc_resp.store_pending;
+
   // Loads
   logic       acc_spec_loads_overflow;
   logic [2:0] acc_spec_loads_pending;
   logic       acc_disp_loads_overflow;
-  logic [2:0] acc_disp_loads_pending;
 
-  assign acc_no_ld_pending = (acc_spec_loads_pending == 3'b0) && (acc_disp_loads_pending == 3'b0);
+  assign acc_no_ld_pending = acc_spec_loads_pending == '0 && acc_buffered_loads_q == '0 &&
+                             acc_disp_loads_pending == '0;
 
   // Count speculative loads. These can still be flushed.
   counter #(
@@ -360,17 +408,17 @@ module acc_dispatcher
       .clk_i     (clk_i),
       .rst_ni    (rst_ni),
       .clear_i   (flush_ex_i),
-      .en_i      ((acc_valid_d && issue_instr_i.op == ACCEL_OP_LOAD) ^ acc_ld_disp),
+      .en_i      ((acc_valid_d && issue_instr_i.op == ACCEL_OP_LOAD) ^ acc_ld_buffered),
       .load_i    (1'b0),
-      .down_i    (acc_ld_disp),
+      .down_i    (acc_ld_buffered),
       .d_i       ('0),
       .q_o       (acc_spec_loads_pending),
       .overflow_o(acc_spec_loads_overflow)
   );
 
-  // Count dispatched loads. These cannot be flushed anymore.
+  // Count loads accepted by Ara until their completion is sampled.
   counter #(
-      .WIDTH          (3),
+      .WIDTH          (InflightMemCountWidth),
       .STICKY_OVERFLOW(0)
   ) i_acc_disp_loads (
       .clk_i     (clk_i),
@@ -393,9 +441,9 @@ module acc_dispatcher
   logic       acc_spec_stores_overflow;
   logic [2:0] acc_spec_stores_pending;
   logic       acc_disp_stores_overflow;
-  logic [2:0] acc_disp_stores_pending;
 
-  assign acc_no_st_pending = (acc_spec_stores_pending == 3'b0) && (acc_disp_stores_pending == 3'b0);
+  assign acc_no_st_pending = acc_spec_stores_pending == '0 && acc_buffered_stores_q == '0 &&
+                             acc_disp_stores_pending == '0;
 
   // Count speculative stores. These can still be flushed.
   counter #(
@@ -405,17 +453,17 @@ module acc_dispatcher
       .clk_i     (clk_i),
       .rst_ni    (rst_ni),
       .clear_i   (flush_ex_i),
-      .en_i      ((acc_valid_d && issue_instr_i.op == ACCEL_OP_STORE) ^ acc_st_disp),
+      .en_i      ((acc_valid_d && issue_instr_i.op == ACCEL_OP_STORE) ^ acc_st_buffered),
       .load_i    (1'b0),
-      .down_i    (acc_st_disp),
+      .down_i    (acc_st_buffered),
       .d_i       ('0),
       .q_o       (acc_spec_stores_pending),
       .overflow_o(acc_spec_stores_overflow)
   );
 
-  // Count dispatched stores. These cannot be flushed anymore.
+  // Count stores accepted by Ara until their completion is sampled.
   counter #(
-      .WIDTH          (3),
+      .WIDTH          (InflightMemCountWidth),
       .STICKY_OVERFLOW(0)
   ) i_acc_disp_stores (
       .clk_i     (clk_i),
